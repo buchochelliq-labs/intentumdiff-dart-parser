@@ -1,0 +1,18 @@
+[package]
+name = "tree-sitter-dart"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+# Patched: src/parser.c + src/scanner.c pre-compiled to lib/libtree_sitter_dart.a for wasm32-wasip2.
+build = "build.rs"
+autolib = false
+
+[lib]
+name = "tree_sitter_dart"
+path = "bindings/rust/lib.rs"
+
+[dependencies.tree-sitter-language]
+version = "0.1"
+
+[build-dependencies]
+cc = "1"
