@@ -103,6 +103,9 @@ const SEMANTIC_TYPES: &[&str] = &[
     "string_literal_single_quotes_multiple",
     "raw_string_literal_double_quotes",
     "raw_string_literal_single_quotes",
+    // `$name` / `${expr}` inside a string: the parser's evidence that the string interpolates,
+    // so "Hello, " + name -> "Hello, $name!" can be named as an interpolation rewrite.
+    "template_substitution",
     "decimal_integer_literal",
     "hex_integer_literal",
     "decimal_floating_point_literal",
@@ -162,6 +165,7 @@ fn label_for_ts(node: tree_sitter::Node<'_>, source: &[u8]) -> String {
         | "string_literal_single_quotes_multiple"
         | "raw_string_literal_double_quotes"
         | "raw_string_literal_single_quotes"
+        | "template_substitution"
         | "list_literal"
         | "set_or_map_literal"
         | "record_literal" => {
@@ -471,6 +475,22 @@ mod body_visibility_tests {
             json.contains("decimal_integer_literal") && json.contains("\"2\""),
             "literal (the actual edited content) pruned: {json}"
         );
+    }
+
+    // An interpolated string keeps its `$name` / `${expr}` substitutions as children, so the
+    // host can tell an interpolation from a plain string that merely contains a `$`.
+    #[test]
+    fn interpolated_strings_keep_their_substitutions() {
+        let source = "void f(String name) {\n  print(\"Hello, $name and ${name.length}!\");\n  print('cost: \\$5');\n}\n";
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&tree_sitter_dart::LANGUAGE.into()).unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        let semantic = super::convert_ts(tree.root_node(), source.as_bytes(), "0", None)
+            .expect("semantic tree");
+        let json = serde_json::to_string(&semantic).unwrap();
+        assert!(json.contains("\"label\":\"$name\""), "simple substitution missing: {json}");
+        assert!(json.contains("\"label\":\"${name.length}\""), "braced substitution missing: {json}");
+        assert_eq!(json.matches("template_substitution").count(), 2, "escaped `\\$` is not one: {json}");
     }
 
     // Issue #46/#72: the signature and its body merge into ONE definition entity so a
