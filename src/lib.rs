@@ -130,6 +130,7 @@ fn is_class_like(node_type: &str) -> bool {
     matches!(
         node_type,
         "class_definition"
+            | "class_declaration"
             | "mixin_declaration"
             | "extension_declaration"
             | "extension_type_declaration"
@@ -142,13 +143,50 @@ fn is_method_like(node_type: &str) -> bool {
         node_type,
         "function_signature"
             | "constructor_signature"
+            | "constant_constructor_signature"
+            | "factory_constructor_signature"
+            | "redirecting_factory_constructor_signature"
+            | "operator_signature"
             | "method_signature"
             | "getter_signature"
             | "setter_signature"
     )
 }
 
+/// The name that a member of a class declares. The grammar puts the signature of a method under up
+/// to three nodes without a name of their own, so every method was labelled `method_signature`,
+/// and removing one method was reported as moves of the others.
+fn declared_name(node: tree_sitter::Node<'_>, source: &[u8]) -> Option<String> {
+    let text = |n: tree_sitter::Node<'_>| n.utf8_text(source).ok().map(str::to_string);
+    let children: Vec<_> = (0..node.named_child_count()).filter_map(|i| node.named_child(i)).collect();
+    match node.kind() {
+        "class_member" | "method_signature" | "declaration" | "initialized_identifier_list"
+        | "static_final_declaration_list" => children.into_iter().find_map(|child| declared_name(child, source)),
+        // `A.named` and `A.of` are two constructors of `A`.
+        "constructor_signature"
+        | "constant_constructor_signature"
+        | "factory_constructor_signature"
+        | "redirecting_factory_constructor_signature" => {
+            let parts: Vec<_> = children.into_iter().take_while(|n| n.kind() == "identifier").filter_map(text).collect();
+            (!parts.is_empty()).then(|| parts.join("."))
+        }
+        "operator_signature" => {
+            let whole = text(node)?;
+            let sign = whole.split_once("operator")?.1.split_once('(')?.0.trim();
+            (!sign.is_empty()).then(|| format!("operator {sign}"))
+        }
+        "function_signature" | "getter_signature" | "setter_signature" | "initialized_identifier"
+        | "static_final_declaration" => {
+            children.into_iter().find(|n| n.kind() == "identifier").and_then(text)
+        }
+        _ => None,
+    }
+}
+
 fn label_for_ts(node: tree_sitter::Node<'_>, source: &[u8]) -> String {
+    if let Some(name) = declared_name(node, source) {
+        return name;
+    }
     let kind = node.kind();
     let txt = |n: tree_sitter::Node<'_>| n.utf8_text(source).unwrap_or("").to_string();
     if node.child_count() == 0 {
@@ -257,6 +295,20 @@ fn convert_ts(
     )
 }
 
+/// The grammar puts each member of a class in a `class_member`, and its signature in a
+/// `method_signature` around the real one. Neither says anything of its own, and a rename was
+/// reported once for each. So the parts of a member stand in the body of the class, and a method
+/// has one signature. That is the outer one: `static` stands in it.
+fn without_wrappers(mut node: SemanticNode) -> Vec<SemanticNode> {
+    if node.node_type == "class_member" {
+        return node.children.into_iter().flat_map(without_wrappers).collect();
+    }
+    if node.node_type == "method_signature" && node.children.len() == 1 && is_method_like(&node.children[0].node_type) {
+        node.children = std::mem::take(&mut node.children[0].children);
+    }
+    vec![node]
+}
+
 /// Issue #46/#72: tree-sitter-dart emits (X_signature)(function_body) as SIBLINGS, so a
 /// body edit could pair into an unchanged neighbour and vanish (the trivial-body matrix's
 /// dart finding), and definition-level facts could not see returns. Wrap each signature
@@ -265,7 +317,7 @@ fn convert_ts(
 fn merge_signature_bodies(node: SemanticNode) -> SemanticNode {
     let mut merged: Vec<SemanticNode> = Vec::with_capacity(node.children.len());
     let mut pending: Option<SemanticNode> = None;
-    for child in node.children.into_iter().map(merge_signature_bodies) {
+    for child in node.children.into_iter().flat_map(without_wrappers).map(merge_signature_bodies) {
         if let Some(signature) = pending.take() {
             if child.node_type == "function_body" {
                 let mut builder = SemanticNodeBuilder::new(
@@ -598,6 +650,35 @@ mod tests {
     fn process_impl_whitespace_returns_valid_json() {
         let out = process_impl("   \n  ");
         t::assert_valid_json(&out, "process(whitespace)");
+    }
+}
+
+#[cfg(test)]
+mod member_name_tests {
+    use super::*;
+
+    #[test]
+    fn every_member_is_labelled_with_its_name() {
+        let source = "class A extends B {\n  A.named(this.x) : y = 1;\n  factory A.of() => A();\n  const A();\n  \
+            static int get size => 1;\n  set size(int v) { x = v; }\n  int f(int a) { return a; }\n  \
+            bool operator ==(Object o) => true;\n  int operator [](int i) => 1;\n  final int x;\n  static const c = 1;\n}\n";
+        let tree: SemanticNode = serde_json::from_str(&process_impl(source)).expect("tree");
+        fn collect<'a>(node: &'a SemanticNode, kind: &str, out: &mut Vec<&'a SemanticNode>) {
+            if node.node_type == kind {
+                out.push(node);
+            }
+            node.children.iter().for_each(|child| collect(child, kind, out));
+        }
+        let of = |kind: &str| {
+            let mut out = Vec::new();
+            collect(&tree, kind, &mut out);
+            out
+        };
+        let labels = |kind: &str| of(kind).into_iter().map(|node| node.label.as_str()).collect::<Vec<_>>();
+        let members: Vec<_> = of("class_body")[0].children.iter().map(|node| node.label.as_str()).collect();
+        assert_eq!(members, ["A.named", "A.of", "A", "size", "size", "f", "operator ==", "operator []", "x", "c"]);
+        assert_eq!(labels("function_definition"), ["A.of", "size", "size", "f", "operator ==", "operator []"]);
+        assert!(of("function_definition").iter().all(|node| node.parent_type.as_deref() == Some("A")));
     }
 }
 
